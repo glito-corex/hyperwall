@@ -1,0 +1,66 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Compiler HyperWall
+        run: cargo build --release -p hyperwall
+
+      - name: Compiler setup.exe (embarque HyperWall)
+        shell: pwsh
+        run: |
+          $env:HYPERWALL_EXE = "$PWD\target\release\hyperwall.exe"
+          cargo build --release -p hyperwall-setup
+
+      - name: Preparer les fichiers
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Le tag $env:GITHUB_REF_NAME ne correspond pas a la version $version de Cargo.toml"
+          }
+          New-Item -ItemType Directory dist | Out-Null
+          $zip = "hyperwall-$version-x64.zip"
+          Compress-Archive -Path target\release\hyperwall.exe -DestinationPath "dist\$zip"
+          Copy-Item target\release\setup.exe dist\setup.exe
+          $entry = [ordered]@{
+            id = "hyperwall"; name = "HyperWall"; version = $version; license = "MIT"
+            by = "community"; author = "glito-corex"; experimental = $true
+            source = "https://github.com/glito-corex/hyperwall"
+            files = @{ x64 = [ordered]@{
+              url = "https://github.com/glito-corex/hyperwall/releases/download/v$version/$zip"
+              sha256 = (Get-FileHash "dist\$zip" -Algorithm SHA256).Hash.ToLower()
+              size = (Get-Item "dist\$zip").Length
+            } }
+            uninstall = "--uninstall"
+            summary = "Wallpapers and shortcut icons for Windows"
+            description = "Changes the wallpaper and the icons of shortcuts. No .exe or .dll is modified. Sends nothing over the network."
+            usage = "Open it, pick a picture or a shortcut. Settings and backups are in %APPDATA%\HyperWall."
+          }
+          $entry | ConvertTo-Json -Depth 5 | Set-Content dist\addons-entry.json -Encoding utf8
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hyperwall
+          path: dist/*
+
+      - name: Publier la release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist).FullName --title $env:GITHUB_REF_NAME --generate-notes

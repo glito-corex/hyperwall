@@ -1,0 +1,27 @@
+[workspace]
+members = ["setup"]
+resolver = "2"
+
+[package]
+name = "hyperwall"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/glito-corex/hyperwall"
+
+[dependencies]
+gpui = "0.2.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "tiff", "webp", "ico"] }
+serde_json = "1"
+dirs = "6"
+rfd = "0.15"
+futures = "0.3"
+winreg = "0.55"
+windows = { version = "0.61", features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_Storage_FileSystem"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
