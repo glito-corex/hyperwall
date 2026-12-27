@@ -17,7 +17,11 @@ dirs = "6"
 rfd = "0.15"
 futures = "0.3"
 winreg = "0.55"
-windows = { version = "0.61", features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_Storage_FileSystem"] }
+windows = { version = "0.61", features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_Graphics_Gdi"] }
+
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+winresource = "0.1"
 
 [profile.release]
 opt-level = "z"

@@ -7,9 +7,10 @@ use std::{
     path::{Path, PathBuf},
 };
 use windows::{
+    Win32::Foundation::SIZE,
     core::{Interface, PCWSTR},
     Win32::System::Com::*,
-    Win32::UI::Shell::{IShellLinkW, ShellLink},
+    Win32::UI::Shell::{IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, ShellLink, SIIGBF_ICONONLY},
 };
 
 #[link(name = "shell32")]
@@ -156,4 +157,61 @@ pub fn image_to_ico(source: &Path) -> Result<PathBuf, String> {
     let out = dir.join(format!("{:016x}.ico", hash.finish()));
     canvas.save_with_format(&out, image::ImageFormat::Ico).map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn GetObjectW(object: *mut std::ffi::c_void, size: i32, out: *mut std::ffi::c_void) -> i32;
+    fn GetDIBits(dc: *mut std::ffi::c_void, bitmap: *mut std::ffi::c_void, start: u32, lines: u32, bits: *mut u8, info: *mut u32, usage: u32) -> i32;
+    fn DeleteObject(object: *mut std::ffi::c_void) -> i32;
+}
+#[link(name = "user32")]
+extern "system" {
+    fn GetDC(window: isize) -> *mut std::ffi::c_void;
+    fn ReleaseDC(window: isize, dc: *mut std::ffi::c_void) -> i32;
+}
+
+/// L'icône affichée par Windows pour ce raccourci, en PNG. A appeler depuis `sta`.
+pub fn preview(lnk: &Path) -> Option<Vec<u8>> {
+    let path = wide(&lnk.to_string_lossy());
+    let factory: IShellItemImageFactory = unsafe { SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None) }.ok()?;
+    let bitmap = unsafe { factory.GetImage(SIZE { cx: 96, cy: 96 }, SIIGBF_ICONONLY) }.ok()?;
+    let handle = bitmap.0 as *mut std::ffi::c_void;
+    // BITMAP : type, largeur, hauteur, ...
+    let mut head = [0u64; 4];
+    let read = unsafe { GetObjectW(handle, 32, head.as_mut_ptr().cast()) };
+    let width = (head[0] >> 32) as u32;
+    let height = (head[1] & 0xffff_ffff) as u32;
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    // BITMAPINFOHEADER : hauteur négative = lignes de haut en bas, 32 bits.
+    let mut info = [0u32; 16];
+    info[0] = 40;
+    info[1] = width;
+    info[2] = (-(height as i32)) as u32;
+    info[3] = 1 | (32 << 16);
+    let ok = read > 0 && !pixels.is_empty() && unsafe {
+        let dc = GetDC(0);
+        let lines = GetDIBits(dc, handle, 0, height, pixels.as_mut_ptr(), info.as_mut_ptr(), 0);
+        ReleaseDC(0, dc);
+        lines > 0
+    };
+    unsafe { DeleteObject(handle) };
+    if !ok {
+        return None;
+    }
+    let opaque = pixels.chunks(4).all(|p| p[3] == 0);
+    for p in pixels.chunks_mut(4) {
+        p.swap(0, 2);
+        if opaque {
+            p[3] = 255;
+        } else if p[3] > 0 {
+            for c in 0..3 {
+                p[c] = (p[c] as u32 * 255 / p[3] as u32).min(255) as u8;
+            }
+        }
+    }
+    let rgba = image::RgbaImage::from_raw(width, height, pixels)?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    rgba.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
 }

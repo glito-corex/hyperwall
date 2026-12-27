@@ -1,13 +1,18 @@
-// Fenêtre principale : état, tâches de fond, onglets Icônes et À propos.
-use crate::{button::button, card::card, hotbar::hotbar, ico, layout::Theme, link::info, wallpaper_ui};
+// Fenêtre principale : état, travaux de fond et clavier. Un fichier par onglet dans first/core.
+use crate::{assets, hotbar::hotbar, ico, icons_ui, info_ui, layout::Theme, library, wallpaper_ui};
+use futures::{channel::mpsc, StreamExt};
 use gpui::{prelude::*, *};
-use std::{collections::HashSet, ops::Range, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Tab {
     Wallpaper,
     Icons,
-    About,
+    Info,
 }
 
 pub struct HyperWall {
@@ -16,34 +21,121 @@ pub struct HyperWall {
     /// Message à afficher, et vrai si c'est une erreur.
     pub status: Option<(String, bool)>,
     pub busy: bool,
-    pub image: Option<PathBuf>,
-    pub preview: Option<Arc<Image>>,
-    pub style: usize,
-    shortcuts: Vec<ico::Shortcut>,
-    changed: HashSet<String>,
-    selected: Option<usize>,
+    pub logo: Arc<Image>,
+    pub search: String,
+    focus: FocusHandle,
+    focused_once: bool,
     blur_applied: Option<bool>,
+
+    pub walls: Vec<PathBuf>,
+    pub thumbs: HashMap<PathBuf, PathBuf>,
+    pub favorites: Vec<PathBuf>,
+    pub recents: Vec<PathBuf>,
+    /// 0 : tous, 1 : récents, 2 : favoris (fonds) ou modifiés (icônes).
+    pub filter: usize,
+    pub selected_wall: Option<PathBuf>,
+    pub dimensions: Option<(u32, u32)>,
+    pub style: usize,
+
+    pub shortcuts: Vec<ico::Shortcut>,
+    pub icons: HashMap<PathBuf, Arc<Image>>,
+    pub changed: HashSet<PathBuf>,
+    pub recent_icons: Vec<PathBuf>,
+    pub selected_icon: Option<PathBuf>,
 }
 
-fn changed_icons() -> HashSet<String> {
-    crate::read::backup().into_iter().filter(|r| r[0] == "icon").map(|r| r[1].clone()).collect()
+fn changed_icons() -> HashSet<PathBuf> {
+    crate::read::backup().into_iter().filter(|r| r[0] == "icon").map(|r| PathBuf::from(&r[1])).collect()
+}
+
+pub fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
 impl HyperWall {
-    pub fn new(theme: Theme) -> Self {
-        Self {
+    pub fn new(theme: Theme, cx: &mut Context<Self>) -> Self {
+        let mut view = Self {
             theme,
             tab: Tab::Wallpaper,
             status: None,
             busy: false,
-            image: None,
-            preview: None,
+            logo: assets::logo_image(),
+            search: String::new(),
+            focus: cx.focus_handle(),
+            focused_once: false,
+            blur_applied: None,
+            walls: library::walls(),
+            thumbs: HashMap::new(),
+            favorites: library::list("favorites.txt"),
+            recents: library::list("recents.txt"),
+            filter: 0,
+            selected_wall: None,
+            dimensions: None,
             style: 0,
             shortcuts: ico::shortcuts(),
+            icons: HashMap::new(),
             changed: changed_icons(),
-            selected: None,
-            blur_applied: None,
+            recent_icons: library::list("recent-icons.txt"),
+            selected_icon: None,
+        };
+        view.load_thumbs(cx);
+        view.load_icons(view.shortcuts.iter().map(|s| s.path.clone()).collect(), cx);
+        if let Some(first) = view.walls.first().cloned() {
+            view.select_wall(first);
         }
+        view
+    }
+
+    /// Les miniatures arrivent une par une : une seule grande image en mémoire à la fois.
+    pub fn load_thumbs(&mut self, cx: &mut Context<Self>) {
+        let todo = self.walls.clone();
+        let (tx, mut rx) = mpsc::unbounded();
+        ico::sta(move || {
+            for path in todo {
+                if let Some(thumb) = library::thumbnail(&path) {
+                    if tx.unbounded_send((path, thumb)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            while let Some((path, thumb)) = rx.next().await {
+                let alive = this.update(cx, |view, cx| {
+                    view.thumbs.insert(path, thumb);
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn load_icons(&mut self, todo: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let (tx, mut rx) = mpsc::unbounded();
+        ico::sta(move || {
+            for path in todo {
+                if let Some(png) = ico::preview(&path) {
+                    if tx.unbounded_send((path, png)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            while let Some((path, png)) = rx.next().await {
+                let alive = this.update(cx, |view, cx| {
+                    view.icons.insert(path, Arc::new(Image::from_bytes(ImageFormat::Png, png)));
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Lance un travail lourd ou une boîte de dialogue hors du fil de l'interface.
@@ -51,7 +143,7 @@ impl HyperWall {
         &mut self,
         cx: &mut Context<Self>,
         job: impl FnOnce() -> T + Send + 'static,
-        done: impl FnOnce(&mut Self, T) + 'static,
+        done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
     ) {
         if self.busy {
             return;
@@ -65,10 +157,10 @@ impl HyperWall {
             let result = rx.await;
             let _ = this.update(cx, |view, cx| {
                 view.busy = false;
-                if let Ok(value) = result {
-                    done(view, value);
-                }
                 view.changed = changed_icons();
+                if let Ok(value) = result {
+                    done(view, value, cx);
+                }
                 cx.notify();
             });
         })
@@ -83,127 +175,127 @@ impl HyperWall {
         });
     }
 
-    fn change_icon(&mut self, cx: &mut Context<Self>, from_image: bool) {
-        let Some(lnk) = self.selected.and_then(|i| self.shortcuts.get(i)).map(|s| s.path.clone()) else {
-            return;
-        };
+    pub fn open_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        self.filter = 0;
+        self.search.clear();
+        self.status = None;
+        cx.notify();
+    }
+
+    pub fn selected_name(&self) -> Option<String> {
+        match self.tab {
+            Tab::Wallpaper => self.selected_wall.as_deref().map(file_name),
+            Tab::Icons => {
+                let path = self.selected_icon.as_ref()?;
+                Some(path.file_stem()?.to_string_lossy().into_owned())
+            }
+            Tab::Info => None,
+        }
+    }
+
+    pub fn select_wall(&mut self, path: PathBuf) {
+        self.dimensions = ::image::image_dimensions(&path).ok();
+        self.selected_wall = Some(path);
+    }
+
+    pub fn apply_wall(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.selected_wall.clone() else { return };
+        let style = self.style;
+        let msg = self.theme.t("Fond d'écran changé.", "Wallpaper changed.");
+        let target = path.clone();
+        self.task(cx, move || crate::background::apply(&target, style), move |view, result, _| {
+            if result.is_ok() {
+                library::remember("recents.txt", &path);
+                view.recents = library::list("recents.txt");
+            }
+            view.report(result, msg);
+        });
+    }
+
+    pub fn add_walls(&mut self, cx: &mut Context<Self>) {
+        self.task(
+            cx,
+            || rfd::FileDialog::new().add_filter("Images", &library::EXTENSIONS).pick_files(),
+            |view, picked, cx| {
+                let Some(paths) = picked else { return };
+                library::add(&paths);
+                view.walls = library::walls();
+                view.load_thumbs(cx);
+                if let Some(first) = paths.into_iter().next() {
+                    view.select_wall(first);
+                }
+            },
+        );
+    }
+
+    pub fn change_icon(&mut self, cx: &mut Context<Self>, from_image: bool) {
+        let Some(lnk) = self.selected_icon.clone() else { return };
         let done_msg = self.theme.t("Icône changée.", "Icon changed.");
         let admin = self.theme.t(
             "(les raccourcis communs à tous les utilisateurs demandent les droits administrateur)",
             "(shortcuts shared by all users need administrator rights)",
         );
+        let target = lnk.clone();
         self.task(
             cx,
             move || -> Option<Result<(), String>> {
                 let chosen = if from_image {
-                    let file = rfd::FileDialog::new()
-                        .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff"])
-                        .pick_file()?;
+                    let file = rfd::FileDialog::new().add_filter("Images", &library::EXTENSIONS).pick_file()?;
                     ico::image_to_ico(&file).map(|p| (p.to_string_lossy().into_owned(), 0))
                 } else {
                     Ok(ico::pick_from_windows()?)
                 };
-                Some(chosen.and_then(|(icon, index)| ico::apply(&lnk, &icon, index)))
+                Some(chosen.and_then(|(icon, index)| ico::apply(&target, &icon, index)))
             },
-            move |view, result| match result {
-                Some(Ok(())) => view.status = Some((done_msg.to_string(), false)),
+            move |view, result, cx| match result {
+                Some(Ok(())) => {
+                    library::remember("recent-icons.txt", &lnk);
+                    view.recent_icons = library::list("recent-icons.txt");
+                    view.load_icons(vec![lnk], cx);
+                    view.status = Some((done_msg.to_string(), false));
+                }
                 Some(Err(e)) => view.status = Some((format!("{e} {admin}"), true)),
                 None => {}
             },
         );
     }
 
-    fn icons(&self, cx: &mut Context<Self>) -> Div {
-        let t = &self.theme;
-        let actions = div()
-            .flex()
-            .flex_wrap()
-            .gap_2()
-            .child(button("pick-dll", t.t("Icône Windows / DLL / ICO…", "Windows / DLL / ICO icon…"), t, true)
-                .on_click(cx.listener(|this, _, _, cx| this.change_icon(cx, false))))
-            .child(button("pick-img", t.t("Depuis une image…", "From a picture…"), t, false)
-                .on_click(cx.listener(|this, _, _, cx| this.change_icon(cx, true))))
-            .child(button("restore-one", t.t("Restaurer", "Restore"), t, false).on_click(cx.listener(
-                |this, _, _, cx| {
-                    let Some(lnk) = this.selected.and_then(|i| this.shortcuts.get(i)).map(|s| s.path.clone()) else {
-                        return;
-                    };
-                    let msg = this.theme.t("Icône d'origine remise.", "Original icon restored.");
-                    this.task(cx, move || ico::restore(&lnk), move |v, r| v.report(r, msg));
+    /// Ctrl+1/2/3 : onglets. Ctrl+F : vider la recherche. Ctrl+Entrée : appliquer. Taper : rechercher.
+    fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        if key.modifiers.control && !key.modifiers.alt {
+            match key.key.as_str() {
+                "1" => self.open_tab(Tab::Wallpaper, cx),
+                "2" => self.open_tab(Tab::Icons, cx),
+                "3" => self.open_tab(Tab::Info, cx),
+                "f" => self.search.clear(),
+                "enter" if self.tab == Tab::Wallpaper => self.apply_wall(cx),
+                _ => return,
+            }
+        } else if self.tab != Tab::Info {
+            match key.key.as_str() {
+                "backspace" => {
+                    self.search.pop();
+                }
+                "escape" => self.search.clear(),
+                "space" => self.search.push(' '),
+                _ => match &key.key_char {
+                    Some(text) => self.search.extend(text.chars().filter(|c| !c.is_control())),
+                    None => return,
                 },
-            )))
-            .child(button("refresh", t.t("Actualiser", "Refresh"), t, false).on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.shortcuts = ico::shortcuts();
-                    this.selected = None;
-                    cx.notify();
-                },
-            )));
-
-        let list = uniform_list(
-            "shortcuts",
-            self.shortcuts.len(),
-            cx.processor(|this, range: Range<usize>, _, cx| {
-                range
-                    .map(|i| {
-                        let t = &this.theme;
-                        let item = &this.shortcuts[i];
-                        let tag = if this.changed.contains(item.path.to_string_lossy().as_ref()) {
-                            t.t("modifiée", "changed")
-                        } else {
-                            ""
-                        };
-                        let selected = this.selected == Some(i);
-                        div()
-                            .id(("row", i))
-                            .flex()
-                            .justify_between()
-                            .w_full()
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .when(selected, |d| d.bg(t.accent).text_color(t.accent_text))
-                            .when(!selected, |d| d.hover(|s| s.bg(t.hover)))
-                            .child(item.name.clone())
-                            .child(div().child(tag))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected = Some(i);
-                                cx.notify();
-                            }))
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .flex_1();
-
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .gap_3()
-            .child(div().text_color(t.text2).child(t.t(
-                "Choisis un raccourci. Seul le raccourci change, jamais le .exe.",
-                "Pick a shortcut. Only the shortcut changes, never the .exe.",
-            )))
-            .child(actions)
-            .child(card(t).flex_1().min_h(px(0.)).child(list))
-    }
-
-    fn about(&self) -> Div {
-        let t = &self.theme;
-        card(t)
-            .child(div().text_xl().child("HyperWall"))
-            .child(format!("Version : {}", info("version")))
-            .child(format!("{} : {}", t.t("Fondation", "Foundation"), info("fondation")))
-            .child(format!("GitHub : {}", info("github")))
-            .child(format!("Mail : {}", info("mail")))
+            }
+        }
+        cx.notify();
     }
 }
 
 impl Render for HyperWall {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.focused_once {
+            self.focused_once = true;
+            window.focus(&self.focus);
+        }
         if self.blur_applied != Some(self.theme.blur) {
             self.blur_applied = Some(self.theme.blur);
             window.set_background_appearance(if self.theme.blur {
@@ -214,24 +306,38 @@ impl Render for HyperWall {
         }
         let t = self.theme.clone();
         let page = match self.tab {
-            Tab::Wallpaper => wallpaper_ui::view(self, cx),
-            Tab::Icons => self.icons(cx),
-            Tab::About => self.about(),
+            Tab::Wallpaper => wallpaper_ui::view(self, window, cx),
+            Tab::Icons => icons_ui::view(self, window, cx),
+            Tab::Info => info_ui::view(self, cx),
+        };
+        let status = if self.busy {
+            Some((t.t("Un instant…", "One moment…").to_string(), false))
+        } else {
+            self.status.clone()
         };
         div()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
             .size_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_4()
             .bg(t.window)
             .text_color(t.text)
             .font_family(SharedString::from(t.font.clone()))
             .text_size(px(t.text_size))
             .child(hotbar(self, cx))
             .child(page)
-            .when_some(self.status.clone(), |d, (message, error)| {
-                d.child(div().text_color(if error { t.danger } else { t.text2 }).child(message))
+            .when_some(status, |d, (message, error)| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px_4()
+                        .py_1()
+                        .border_t_1()
+                        .border_color(t.border)
+                        .text_color(if error { t.danger } else { t.text2 })
+                        .child(message),
+                )
             })
     }
 }

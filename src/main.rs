@@ -3,6 +3,14 @@
 
 #[path = "background/background.rs"]
 mod background;
+#[path = "background/library.rs"]
+mod library;
+#[path = "layout/assets.rs"]
+mod assets;
+#[path = "first/core/icons-ui.rs"]
+mod icons_ui;
+#[path = "first/core/info-ui.rs"]
+mod info_ui;
 #[path = "background/ico.rs"]
 mod ico;
 #[path = "first/core/wallpaper-ui.rs"]

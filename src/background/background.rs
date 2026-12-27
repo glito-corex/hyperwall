@@ -67,11 +67,3 @@ pub fn restore() -> Result<(), String> {
     rows.remove(i);
     write::save_backup(&rows)
 }
-
-/// Petite miniature PNG : on ne garde jamais l'image 8K en mémoire.
-pub fn thumbnail(path: &Path) -> Result<Vec<u8>, String> {
-    let small = image::open(path).map_err(|e| e.to_string())?.thumbnail(480, 270);
-    let mut out = std::io::Cursor::new(Vec::new());
-    small.write_to(&mut out, image::ImageFormat::Png).map_err(|e| e.to_string())?;
-    Ok(out.into_inner())
-}

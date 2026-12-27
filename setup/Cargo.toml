@@ -8,6 +8,10 @@ license = "MIT"
 name = "setup"
 path = "src/main.rs"
 
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+winresource = "0.1"
+
 [dependencies]
 gpui = "0.2.2"
 dirs = "6"
