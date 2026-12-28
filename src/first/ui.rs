@@ -316,7 +316,6 @@ impl Render for HyperWall {
             self.status.clone()
         };
         div()
-            .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .size_full()
             .flex()
@@ -326,7 +325,9 @@ impl Render for HyperWall {
             .font_family(SharedString::from(t.font.clone()))
             .text_size(px(t.text_size))
             .child(hotbar(self, cx))
-            .child(page)
+            // Le suivi du clavier reste sous la barre de titre : sur toute la fenêtre,
+            // il annulait le clic et empêchait de la déplacer.
+            .child(div().track_focus(&self.focus).flex().flex_col().flex_1().min_h(px(0.)).child(page))
             .when_some(status, |d, (message, error)| {
                 d.child(
                     div()
